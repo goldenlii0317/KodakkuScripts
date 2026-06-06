@@ -1,0 +1,135 @@
+#region 常量和变量定义
+
+private static readonly Dictionary<uint, float> CardBuffs = new()
+{
+    { 4876, (float)Math.PI / 2 },
+    { 4877, (float)-Math.PI / 2 },
+    { 4878, (float)Math.PI * 2 },
+    { 4879, (float)Math.PI }
+};
+
+private static readonly Dictionary<uint, float> InterBuffs = new()
+{
+    { 5079, (float)Math.PI * 3 / 4 },
+    { 5080, (float)-Math.PI / 4 },
+    { 5081, (float)Math.PI / 4 },
+    { 5082, (float)-Math.PI * 3 / 4 }
+};
+
+private const float OFFSET = (float)(22.5 * Math.PI / 180.0);
+private static readonly Vector3 CENTER = new(100f, 0f, 100f);
+
+// 缓存Buff事件状态的锁与字典
+private readonly object _buffLock = new();
+private readonly Dictionary<uint, int> _myReceivedBuffs = new();
+private bool _isBuffProcessing = false;
+
+#endregion
+
+#region Buff指路核心逻辑
+
+[ScriptMethod(
+    name = "双Buff获取与连线指引",
+    eventType = EventTypeEnum.StatusAdd,
+    eventCondition = ["StatusID:regex:^(4876|4877|4878|4879|5079|5080|5081|5082)$"],
+    userControl: false)]
+public void OnSpecificBuffAdd(Event evt, ScriptAccessory sa)
+{
+    // 利用 Helper 方法检查是否是自己
+    if (evt.TargetId() != sa.Data.Me) 
+        return;
+    
+    // 解析BuffID和持续时间
+    uint buffId = evt.IconId(); // 如果 Helpers 里的 IconId 可以通用解析16进制ID，或者使用 uint.Parse(evt.StatusID)
+    int durationMs = JsonConvert.DeserializeObject<int>(evt["DurationMilliseconds"]);
+
+    lock (_buffLock)
+    {
+        _myReceivedBuffs[buffId] = durationMs;
+
+        // 如果已经启动了处理进程，则不再重复启动，只是把buff存进去
+        if (_isBuffProcessing) return;
+        _isBuffProcessing = true;
+    }
+
+    // 开启异步线程处理
+    Task.Run(async () =>
+    {
+        // 延时 100ms，等待同一时间附加的多个 Buff 全部收集到 _myReceivedBuffs 中
+        await Task.Delay(100);
+
+        uint cardBuff = 0, interBuff = 0;
+        int cardTimerMs = int.MaxValue, interTimerMs = int.MaxValue;
+
+        // 从字典中提取并清空缓存
+        lock (_buffLock)
+        {
+            foreach (var kvp in _myReceivedBuffs)
+            {
+                if (CardBuffs.ContainsKey(kvp.Key)) { cardBuff = kvp.Key; cardTimerMs = kvp.Value; }
+                if (InterBuffs.ContainsKey(kvp.Key)) { interBuff = kvp.Key; interTimerMs = kvp.Value; }
+            }
+            _myReceivedBuffs.Clear();
+            _isBuffProcessing = false;
+        }
+
+        // Lua 的逻辑运算
+        int shortBuffTimerMs = Math.Min(cardTimerMs, interTimerMs);
+        bool isCard = (interBuff == 0); // 只有CardBuff
+
+        float length1, length2, firstAngle, secondAngle;
+
+        if (isCard)
+        {
+            length1 = 12f;
+            length2 = (float)Math.Sqrt(36 + 144);
+            firstAngle = CardBuffs[cardBuff];
+            secondAngle = firstAngle - OFFSET;
+        }
+        else if (cardTimerMs == shortBuffTimerMs)
+        {
+            length1 = 12f * (float)Math.Sqrt(2);
+            length2 = (float)Math.Sqrt(36 + 144);
+            firstAngle = InterBuffs[interBuff];
+            secondAngle = InterBuffs[interBuff] - OFFSET;
+        }
+        else 
+        {
+            // 先短再长
+            length1 = (float)Math.Sqrt(36 + 144);
+            length2 = 12f * (float)Math.Sqrt(2);
+            firstAngle = InterBuffs[interBuff] - OFFSET;
+            secondAngle = InterBuffs[interBuff];
+        }
+
+        // 计算目标点
+        Vector3 pos1 = GetPosInDirection(CENTER, firstAngle, length1);
+        Vector3 pos2 = GetPosInDirection(CENTER, secondAngle, length2);
+
+        // --- 开始第一段连线指路 ---
+        // 注意：这里用到了你提供的 Helpers 代码中的 WaypointDp
+        var dp1 = sa.WaypointDp(pos1, (uint)shortBuffTimerMs, 0, "Buff指引_第一段");
+        sa.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Displacement, dp1);
+        sa.Debug($"第一段指引生成: 坐标 {pos1}, 持续 {shortBuffTimerMs}ms");
+
+        // 等待第一个短Buff结束
+        await Task.Delay(shortBuffTimerMs);
+
+        // --- 开始第二段连线指路 ---
+        var dp2 = sa.WaypointDp(pos2, 3000, 0, "Buff指引_第二段");
+        sa.Method.SendDraw(DrawModeEnum.Imgui, DrawTypeEnum.Displacement, dp2);
+        sa.Debug($"第二段指引生成: 坐标 {pos2}, 持续 3000ms");
+    });
+}
+
+// 极坐标推算辅助方法
+private Vector3 GetPosInDirection(Vector3 center, float radian, float length)
+{
+    return new Vector3(
+        center.X + (float)Math.Sin(radian) * length,
+        center.Y,
+        center.Z + (float)Math.Cos(radian) * length
+    );
+}
+
+#endregion
